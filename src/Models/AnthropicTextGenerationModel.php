@@ -303,6 +303,23 @@ class AnthropicTextGenerationModel extends AbstractApiBasedModel implements Text
     protected function prepareGenerateTextParams(array $prompt): array
     {
         $config = $this->getConfig();
+        $customOptions = $config->getCustomOptions();
+
+        /*
+         * Prompt caching: default on for Anthropic Messages API.
+         * - Explicit breakpoint on system (or last tool if no system) so the
+         *   stable tools+system prefix is written even when the final message
+         *   always differs between drafts.
+         * - Top-level cache_control enables automatic caching so agent rounds
+         *   reuse prior turns as the conversation grows.
+         * Opt out: custom option cache_control => false|null.
+         * Override TTL/shape: custom option cache_control => ['type'=>'ephemeral','ttl'=>'1h'].
+         */
+        $cacheControlOption = array_key_exists('cache_control', $customOptions)
+            ? $customOptions['cache_control']
+            : ['type' => 'ephemeral'];
+        $promptCachingEnabled = is_array($cacheControlOption);
+        $cacheControl = $promptCachingEnabled ? $cacheControlOption : null;
 
         $params = [
             'model' => $this->metadata()->getId(),
@@ -311,7 +328,17 @@ class AnthropicTextGenerationModel extends AbstractApiBasedModel implements Text
 
         $systemInstruction = $config->getSystemInstruction();
         if ($systemInstruction) {
-            $params['system'] = $systemInstruction;
+            if ($promptCachingEnabled) {
+                $params['system'] = [
+                    [
+                        'type' => 'text',
+                        'text' => $systemInstruction,
+                        'cache_control' => $cacheControl,
+                    ],
+                ];
+            } else {
+                $params['system'] = $systemInstruction;
+            }
         }
 
         // The 'max_tokens' parameter is required in the Anthropic API, so it is always set.
@@ -350,14 +377,21 @@ class AnthropicTextGenerationModel extends AbstractApiBasedModel implements Text
         $webSearch = $config->getWebSearch();
         if (is_array($functionDeclarations) || $webSearch) {
             $params['tools'] = $this->prepareToolsParam($functionDeclarations, $webSearch);
+            if ($promptCachingEnabled && !$systemInstruction && $params['tools'] !== []) {
+                $lastToolIndex = array_key_last($params['tools']);
+                $params['tools'][$lastToolIndex]['cache_control'] = $cacheControl;
+            }
         }
 
         /*
          * Any custom options are added to the parameters as well.
          * This allows developers to pass other options that may be more niche or not yet supported by the SDK.
+         * cache_control is handled above (default on / opt-out / override).
          */
-        $customOptions = $config->getCustomOptions();
         foreach ($customOptions as $key => $value) {
+            if ($key === 'cache_control') {
+                continue;
+            }
             /*
              * Extra tools (such as the code execution tool needed by Agent Skills) are added
              * alongside the function declarations and web search tool rather than replacing them.
@@ -381,6 +415,10 @@ class AnthropicTextGenerationModel extends AbstractApiBasedModel implements Text
                 );
             }
             $params[$key] = $value;
+        }
+
+        if ($promptCachingEnabled) {
+            $params['cache_control'] = $cacheControl;
         }
 
         return $params;
